@@ -1,0 +1,7 @@
+node_modules/
+artifacts/
+.env
+.env.*
+auth.json
+*.log
+*.tgz
