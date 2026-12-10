@@ -1,0 +1,33 @@
+{
+  "name": "gentle-openai-images",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Approval-gated OpenAI image generation for Gentle Shell and Pi",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Maicololiveras/gentle-openai-images.git"
+  },
+  "keywords": [
+    "pi-package",
+    "gentle-shell-extension",
+    "openai",
+    "image-generation"
+  ],
+  "engines": {
+    "node": ">=24"
+  },
+  "files": [
+    "extensions/openai-images.ts",
+    "src/openai-images.mjs",
+    "CHANGELOG.md"
+  ],
+  "scripts": {
+    "test": "node --test"
+  },
+  "pi": {
+    "extensions": [
+      "./extensions/openai-images.ts"
+    ]
+  }
+}
