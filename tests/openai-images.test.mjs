@@ -27,18 +27,31 @@ const manifest = JSON.parse(await readFile(new URL("../package.json", import.met
 const originalEnv = process.env;
 const startup = [];
 const originalFetch = globalThis.fetch;
-let tool;
+let register;
+let initial;
 try {
   process.env = { OPENAI_IMAGE_API_KEY: "synthetic-startup-key" };
   globalThis.fetch = async () => { startup.push("fetch"); throw new Error("Unexpected startup fetch"); };
   const extension = manifest.pi.extensions.find((path) => path === "./extensions/openai-images.ts");
   assert.ok(extension, "The package manifest must load the independent image extension");
-  const { default: register } = await import(new URL(`../${extension.slice(2)}`, import.meta.url));
-  register({ registerTool(definition) { assert.equal(tool, undefined); tool = definition; } });
+  ({ default: register } = await import(new URL(`../${extension.slice(2)}`, import.meta.url)));
+  initial = install();
 } finally {
   process.env = originalEnv;
   globalThis.fetch = originalFetch;
   hook.deregister();
+}
+
+function install() {
+  let tool;
+  const commands = new Map();
+  const events = new Map();
+  register({
+    registerTool(definition) { assert.equal(tool, undefined); tool = definition; },
+    registerCommand(name, definition) { commands.set(name, definition); },
+    on(name, handler) { events.set(name, handler); },
+  });
+  return { tool, commands, events };
 }
 
 const KEY = "synthetic-secret-image-key";
@@ -75,22 +88,37 @@ async function setup(t, { fetchReply = () => response(), hasUI = true, confirm =
     requests.push(args);
     return fetchReply(...args);
   });
-  return { cwd, events, requests, run(params = { prompt: PROMPT, filename: FILE }, workdir = cwd) {
-    const original = process.env;
-    process.env = env;
-    return (async () => {
+  const instance = install();
+  const manager = { id: "session-a", getSessionId() { return this.id; } };
+  const signalFor = (options) => options.signal ?? signal;
+  const ui = { confirm: async (...args) => { events.push(["confirm", ...args]); return confirm(...args); },
+    notify: (...args) => events.push(["notify", ...args]) };
+  return {
+    cwd, events, requests, instance, manager,
+    revoke() { return instance.commands.get("images-revoke").handler("", { hasUI, ui }); },
+    run(params = { prompt: PROMPT, filename: FILE }, workdir = cwd, options = {}) {
+      const original = process.env;
+      process.env = options.key === undefined ? env : { OPENAI_IMAGE_API_KEY: options.key };
       try {
-        return await tool.execute("call", params, signal, undefined, {
-          cwd: workdir, hasUI, ui: { confirm: async (...args) => { events.push(["confirm", ...args]); return confirm(...args); } },
+        return instance.tool.execute("call", params, signalFor(options), undefined, {
+          cwd: workdir, hasUI: options.hasUI ?? hasUI, ui,
+          sessionManager: options.manager === undefined ? manager : options.manager,
         });
       } finally { process.env = original; }
-    })();
-  } };
+    },
+  };
 }
 
-function success(path) {
-  return { content: [{ type: "text", text: path }], details: { path } };
+function success(path, preview = png) {
+  const content = [{ type: "text", text: path }];
+  if (preview) content.push({ type: "image", data: preview.toString("base64"), mimeType: "image/png" });
+  return { content, details: { path } };
 }
+
+function named(filename) { return { prompt: PROMPT, filename }; }
+function eventNames(f) { return f.events.map(([event]) => event); }
+function errorText(result) { assert.equal(result.isError, true); return result.content[0].text; }
+
 async function rejected(f, reason, expectedEvents, files = []) {
   assert.deepEqual(await f.run(), { isError: true, content: [{ type: "text", text: reason }], details: {} });
   assert.deepEqual(f.events.map(([event]) => event), expectedEvents);
@@ -99,10 +127,13 @@ async function rejected(f, reason, expectedEvents, files = []) {
 }
 
 test("registers only generate_image without network startup", () => {
+  const { tool, commands, events } = initial;
   assert.equal(tool.name, "generate_image");
   assert.deepEqual(Object.keys(tool.parameters.properties), ["prompt", "filename"]);
   assert.equal(tool.parameters.additionalProperties, false);
   assert.deepEqual(startup, []);
+  assert.deepEqual([...commands.keys()], ["images-revoke"]);
+  assert.deepEqual([...events.keys()], ["session_start", "session_shutdown", "context"]);
   assert.deepEqual(manifest.pi.extensions, ["./extensions/openai-images.ts"]);
 });
 
@@ -114,7 +145,8 @@ test("one explicit approval sends the fixed UTF-8 request and writes exactly the
   assert.deepEqual(f.events.map(([name]) => name), ["confirm", "fetch"]);
   assert.match(f.events[0][2], /API credits/i);
   assert.doesNotMatch(JSON.stringify(f.events[0]), /synthetic-secret|A café/);
-  assert.equal(f.events[0][3].signal, controller.signal);
+  assert.ok(f.events[0][3].signal instanceof AbortSignal);
+  assert.match(f.events[0][2], /multiple prompts.*each time/);
   assert.equal(f.requests.length, 1);
   const [[url, options]] = f.requests;
   assert.equal(url, "https://api.openai.com/v1/images/generations");
@@ -287,4 +319,135 @@ test("passes a bounded deadline into fetch and cancels a stalled response body",
   assert.ok(Number.isInteger(ms) && ms > 0 && ms <= 120_000);
   assert.equal(f.requests[0][1].signal.aborted, true);
   assert.equal(streamCanceled, true);
+});
+
+
+test("approval covers multiple images in one chat, including two calls waiting together", async (t) => {
+  const gate = Promise.withResolvers();
+  const prompted = Promise.withResolvers();
+  const f = await setup(t, { confirm() { prompted.resolve(); return gate.promise; } });
+  const first = f.run();
+  await prompted.promise;
+  const second = f.run(named("second.png"));
+  assert.deepEqual(eventNames(f), ["confirm"]);
+  gate.resolve(true);
+  assert.deepEqual(await first, success("artifacts/poster.png"));
+  assert.deepEqual(await second, success("artifacts/second.png"));
+  assert.deepEqual(await f.run(named("third.png")), success("artifacts/third.png"));
+  assert.deepEqual(eventNames(f), ["confirm", "fetch", "fetch", "fetch"]);
+});
+
+test("an earlier approval cannot authorize a different or unidentified session", async (t) => {
+  let approved = true;
+  const f = await setup(t, { confirm: () => approved });
+  assert.deepEqual(await f.run(), success("artifacts/poster.png"));
+  approved = false;
+  assert.match(errorText(await f.run(named("unknown.png"), f.cwd, { manager: null })), /active interactive session/);
+  const other = { getSessionId: () => "session-a" };
+  assert.match(errorText(await f.run(named("different-manager.png"), f.cwd, { manager: other })), /not approved/);
+  f.manager.id = "session-b";
+  assert.match(errorText(await f.run(named("different-id.png"))), /not approved/);
+  assert.deepEqual(eventNames(f), ["confirm", "fetch", "confirm", "confirm"]);
+});
+
+test("resuming the same ID or shutting down does not restore a consent decision", async (t) => {
+  let approved = true;
+  const f = await setup(t, { confirm: () => approved });
+  assert.deepEqual(await f.run(), success("artifacts/poster.png"));
+  approved = false;
+  f.instance.events.get("session_shutdown")();
+  assert.match(errorText(await f.run(named("closed.png"))), /active interactive session/);
+  f.instance.events.get("session_start")();
+  assert.match(errorText(await f.run(named("resumed.png"))), /not approved/);
+  assert.deepEqual(eventNames(f), ["confirm", "fetch", "confirm"]);
+});
+
+test("a key change requires a new approval and an existing grant never allows headless requests", async (t) => {
+  let approved = true;
+  const f = await setup(t, { confirm: () => approved });
+  assert.deepEqual(await f.run(), success("artifacts/poster.png"));
+  approved = false;
+  assert.match(errorText(await f.run(named("headless.png"), f.cwd, { hasUI: false })), /interactive approval/);
+  assert.match(errorText(await f.run(named("new-key.png"), f.cwd, { key: "synthetic-other-project" })), /not approved/);
+  assert.deepEqual(eventNames(f), ["confirm", "fetch", "confirm"]);
+});
+
+test("switching session identity while the dialog is open does not grant consent", async (t) => {
+  const gate = Promise.withResolvers();
+  const prompted = Promise.withResolvers();
+  const f = await setup(t, { confirm() { prompted.resolve(); return gate.promise; } });
+  const old = f.run();
+  await prompted.promise;
+  f.manager.id = "other-session";
+  gate.resolve(true);
+  assert.match(errorText(await old), /canceled/);
+  assert.deepEqual(eventNames(f), ["confirm"]);
+});
+
+test("revocation rejects a late click and forces an independent new confirmation", async (t) => {
+  const late = Promise.withResolvers();
+  const prompted = Promise.withResolvers();
+  let calls = 0;
+  const f = await setup(t, { confirm() {
+    if (++calls === 1) { prompted.resolve(); return late.promise; }
+    return false;
+  } });
+  const old = f.run();
+  await prompted.promise;
+  await f.revoke();
+  assert.match(errorText(await old), /canceled/);
+  late.resolve(true);
+  assert.match(errorText(await f.run(named("new.png"))), /not approved/);
+  assert.deepEqual(eventNames(f), ["confirm", "notify", "confirm"]);
+});
+
+test("revocation after dispatch aborts the local request and prevents the save", async (t) => {
+  const sent = Promise.withResolvers();
+  const result = Promise.withResolvers();
+  const f = await setup(t, { fetchReply() { sent.resolve(); return result.promise; } });
+  const running = f.run();
+  await sent.promise;
+  await f.revoke();
+  assert.equal(f.requests[0][1].signal.aborted, true);
+  result.resolve(response());
+  assert.match(errorText(await running), /canceled/);
+  assert.deepEqual(await readdir(f.cwd), []);
+  assert.deepEqual(eventNames(f), ["confirm", "fetch", "notify"]);
+});
+
+test("a canceled second caller cannot send a request even when the first grants the chat", async (t) => {
+  const gate = Promise.withResolvers();
+  const prompted = Promise.withResolvers();
+  const f = await setup(t, { confirm() { prompted.resolve(); return gate.promise; } });
+  const first = f.run();
+  await prompted.promise;
+  const controller = new AbortController();
+  const second = f.run(named("canceled.png"), f.cwd, { signal: controller.signal });
+  controller.abort();
+  assert.match(errorText(await second), /canceled/);
+  gate.resolve(true);
+  assert.deepEqual(await first, success("artifacts/poster.png"));
+  assert.deepEqual(eventNames(f), ["confirm", "fetch"]);
+});
+
+test("the RPC tool result keeps a viewable PNG; chat-model context gets only its path", async (t) => {
+  const f = await setup(t);
+  const result = await f.run();
+  assert.deepEqual(result, success("artifacts/poster.png"));
+  const example = { role: "toolResult", toolName: "generate_image", toolCallId: "own", ...result };
+  const other = { ...example, toolName: "read", toolCallId: "other" };
+  const handler = f.instance.events.get("context");
+  const snapshot = JSON.stringify(example);
+  const context = handler({ messages: [example, other] });
+  assert.deepEqual(context.messages[0].content, [{ type: "text", text: "artifacts/poster.png" }]);
+  assert.equal(context.messages[1], other);
+  assert.equal(JSON.stringify(example), snapshot);
+  assert.equal(handler({ messages: [other] }), undefined);
+});
+
+test("large PNGs remain saved and fall back to a path instead of bloating the panel", async (t) => {
+  const big = Buffer.concat([png.subarray(0, -12), chunk("tEXt", Buffer.alloc(2 * 1024 * 1024)), png.subarray(-12)]);
+  const f = await setup(t, { fetchReply: () => response(big) });
+  assert.deepEqual(await f.run(), success("artifacts/poster.png", null));
+  assert.deepEqual(await readFile(join(f.cwd, "artifacts", FILE)), big);
 });

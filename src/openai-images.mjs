@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { crc32, inflateSync } from "node:zlib";
 
 const ENDPOINT = "https://api.openai.com/v1/images/generations";
-const MODEL = "gpt-image-2.5-flare";
+export const MODEL = "gpt-image-2.5-flare";
 const MAX_RESPONSE = 16 * 1024 * 1024;
 const TIMEOUT_MS = 120_000;
 const SIGNATURE = Buffer.from("89504e470d0a1a0a", "hex");
@@ -192,7 +192,7 @@ async function requestPng(prompt, key, signal) {
   }
 }
 
-export async function generateImage({ prompt, filename }, ctx, signal, withFileMutationQueue) {
+export async function generateImage({ prompt, filename }, ctx, signal, withFileMutationQueue, permission) {
   if (signal?.aborted) return { error: CANCELED };
   if (!ctx.hasUI) return { error: "Image generation requires interactive approval." };
   const key = process.env.OPENAI_IMAGE_API_KEY?.trim();
@@ -210,25 +210,20 @@ export async function generateImage({ prompt, filename }, ctx, signal, withFileM
     const directory = join(path, "artifacts");
     const target = join(directory, name);
     checkDestination(workspace, directory, target);
-    let approved;
-    try {
-      approved = await ctx.ui.confirm("Generate an OpenAI image?", `Send the image prompt to OpenAI for one ${MODEL} image? This may use API credits.`, { signal });
-    } catch {
-      // A failed or interrupted dialog must not authorize a request.
-    }
-    if (signal?.aborted) return { error: CANCELED };
-    if (approved !== true) return { error: "Image generation was not approved." };
+    const lease = await permission.acquire(ctx, signal, workspace, key);
+    if (lease.error) return lease;
+    if (lease.signal.aborted || !lease.isCurrent()) return { error: CANCELED };
     checkDestination(workspace, directory, target);
-    const result = await requestPng(prompt, key, signal);
-    if (signal?.aborted) return { error: CANCELED };
+    const result = await requestPng(prompt, key, lease.signal);
+    if (lease.signal.aborted || !lease.isCurrent()) return { error: CANCELED };
     if (result.error) return result;
 
     return await withFileMutationQueue(target, () => {
-      if (signal?.aborted) return { error: CANCELED };
+      if (lease.signal.aborted || !lease.isCurrent()) return { error: CANCELED };
       // Recheck at write time, with no JS yield before the exclusive create.
       checkDestination(workspace, directory, target, true);
       writeFileSync(target, result.png, { flag: "wx" });
-      return { path: `artifacts/${name}` };
+      return { path: `artifacts/${name}`, png: result.png };
     });
   } catch (error) {
     if (error instanceof ArtifactError) return { error: error.message };
