@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.0
 
 - Generate up to two images in parallel per workspace and process. Reserve destination filenames before approval so duplicates and third concurrent calls are rejected without sending another request.
 - Accept optional `quality: "medium"` for more detail; `"low"` remains the default.

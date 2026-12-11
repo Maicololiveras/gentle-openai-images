@@ -37,7 +37,7 @@ jobs:
         run: node scripts/rpc-smoke.mjs "$RUNNER_TEMP/pi/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js"
 
   publish:
-    name: Publish v0.2.0
+    name: Publish v0.3.0
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     needs: verify
     runs-on: ubuntu-latest
@@ -45,7 +45,7 @@ jobs:
     permissions:
       contents: write
     concurrency:
-      group: publish-v0.2.0
+      group: publish-v0.3.0
       cancel-in-progress: false
     steps:
       - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
@@ -58,7 +58,7 @@ jobs:
         run: |
           set -euo pipefail
           version="$(node -p "require('./package.json').version")"
-          [[ "$version" == "0.2.0" ]] || exit 0
+          [[ "$version" == "0.3.0" ]] || exit 0
           tag="v$version"
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           if git ls-remote --exit-code --refs origin "refs/tags/$tag" >/dev/null; then
@@ -72,7 +72,7 @@ jobs:
             status=$?
             [[ "$status" == "2" ]] || exit "$status"
           fi
-          awk '/^## 0\.2\.0$/{read_version=1;next} /^## /&&read_version{exit} read_version' CHANGELOG.md > "$RUNNER_TEMP/release-notes.md"
+          awk '/^## 0\.3\.0$/{read_version=1;next} /^## /&&read_version{exit} read_version' CHANGELOG.md > "$RUNNER_TEMP/release-notes.md"
           test -s "$RUNNER_TEMP/release-notes.md"
           gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
             --title "$tag" --notes-file "$RUNNER_TEMP/release-notes.md"

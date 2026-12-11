@@ -7,9 +7,11 @@ Generate a PNG from Gentle Shell, `gs`, or `gs-p` without changing your chat mod
 Choose the launcher you use; these commands target the stable and preview installations separately. Stable `gs` and Gentle Shell GPUI share installed packages. Close and start a new agent after installing.
 
 ```sh
-gs install git:github.com/Maicololiveras/gentle-openai-images@v0.2.0
-gs-p install git:github.com/Maicololiveras/gentle-openai-images@v0.2.0
+gs install git:github.com/Maicololiveras/gentle-openai-images@v0.3.0
+gs-p install git:github.com/Maicololiveras/gentle-openai-images@v0.3.0
 ```
+
+To upgrade from v0.2.0, remove `git:github.com/Maicololiveras/gentle-openai-images@v0.2.0` with the same launcher's `remove` command, then install the v0.3.0 source above. If you installed in both stable and preview, upgrade each separately.
 
 When working from a checkout before a release, replace the Git source with its absolute local path. On Pi without Gentle Shell, use `pi install` with the same Git source. This package requires Node 24 for local development and targets the tested Pi 1.5 and 1.8 host APIs.
 
