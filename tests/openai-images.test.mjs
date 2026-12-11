@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import { mkdtemp, mkdir, readFile, readdir, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
-import { registerHooks } from "node:module";
+import { registerHooks, syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -460,6 +461,42 @@ test("overlaps two POSTs in one workspace, rejects a third, and releases a slot 
   assert.deepEqual(await f.run(named("third.png")), success("artifacts/third.png"));
   assert.equal(f.requests.length, 4);
   assert.deepEqual(await readdir(join(f.cwd, "artifacts")), [FILE, "second.png", "third.png"]);
+});
+
+test("case-differing canonical workspaces with distinct identities have independent slots", async (t) => {
+  const reply = Promise.withResolvers();
+  const f = await setup(t, { fetchReply: () => reply.promise.then(() => new Response(null, { status: 503 })) });
+  // Simulate a case-sensitive directory without needing to change OS settings.
+  const roots = [join(f.cwd, "Work"), join(f.cwd, "work")];
+  const identities = new Map(roots.map((path, i) => [path, {
+    dev: 1n, ino: (1n << 54n) + BigInt(i), isDirectory: () => true, isSymbolicLink: () => false,
+  }]));
+  const { realpathSync, lstatSync } = fs;
+  const canonical = t.mock.method(fs, "realpathSync", (path, options) =>
+    identities.has(path) ? path : realpathSync(path, options));
+  const stat = t.mock.method(fs, "lstatSync", (path, options) =>
+    identities.get(path) ?? lstatSync(path, options));
+  syncBuiltinESMExports();
+  const instances = roots.map(() => install());
+  const pending = [];
+  try {
+    for (const filename of [FILE, "second.png"]) {
+      pending.push(...roots.map((root, i) => f.run(named(filename), root, { instance: instances[i] })));
+      await nextTurn();
+      assert.equal(f.requests.length, pending.length);
+      assert.ok(f.requests.every(([, options]) => options.method === "POST"));
+    }
+    assert.equal(eventNames(f).filter((name) => name === "confirm").length, 2);
+    assert.deepEqual(await readdir(f.cwd), []);
+  } finally {
+    reply.resolve();
+    await Promise.allSettled(pending);
+    canonical.mock.restore();
+    stat.mock.restore();
+    syncBuiltinESMExports();
+  }
+  for (const call of pending) assert.equal(errorText(await call), failure);
+  assert.deepEqual(await readdir(f.cwd), []);
 });
 
 test("a denied approval releases the same destination for a later call", async (t) => {

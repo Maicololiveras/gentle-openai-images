@@ -24,18 +24,18 @@ class InvalidResponse extends Error {}
 // the request, and the exclusive write; other processes do not see it.
 const reservations = new Map();
 
-function reserveDestination(canonicalWorkspace, name) {
-  const windows = process.platform === "win32";
-  const workspace = windows ? canonicalWorkspace.toLowerCase() : canonicalWorkspace;
-  const destination = windows ? name.toLowerCase() : name;
-  let active = reservations.get(workspace);
+function reserveDestination({ dev, ino }, name) {
+  // Directory identity keeps aliases together without folding distinct workspace paths.
+  const workspaceKey = `${dev}:${ino}`;
+  const destination = process.platform === "win32" ? name.toLowerCase() : name;
+  let active = reservations.get(workspaceKey);
   if (active?.has(destination)) throw new ArtifactError(DUPLICATE);
   if (active?.size === 2) throw new ArtifactError(SATURATED);
-  if (!active) reservations.set(workspace, active = new Set());
+  if (!active) reservations.set(workspaceKey, active = new Set());
   active.add(destination);
   return () => {
     active.delete(destination);
-    if (active.size === 0) reservations.delete(workspace);
+    if (active.size === 0) reservations.delete(workspaceKey);
   };
 }
 
@@ -235,7 +235,7 @@ export async function generateImage({ prompt, filename, quality = "low" }, ctx, 
     const directory = join(path, "artifacts");
     const target = join(directory, name);
     checkDestination(workspace, directory, target);
-    release = reserveDestination(path, name);
+    release = reserveDestination(workspace, name);
     const lease = await permission.acquire(ctx, signal, workspace, key);
     if (lease.error) return lease;
     if (lease.signal.aborted || !lease.isCurrent()) return { error: CANCELED };
