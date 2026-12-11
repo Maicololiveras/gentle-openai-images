@@ -4,6 +4,7 @@ import { registerHooks } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { setImmediate as nextTurn } from "node:timers/promises";
 import { crc32, deflateSync } from "node:zlib";
 
 // Load the actual tool entry point without the installed runtime or its settings.
@@ -13,6 +14,7 @@ const imports = new Map([
     String: options => ({ type: "string", ...options }), Optional: schema => ({ ...schema, optional: true }),
   };`],
   ["@earendil-works/pi-coding-agent", "export const withFileMutationQueue = async (_path, work) => work();"],
+  ["@earendil-works/pi-ai", "export const StringEnum = (values, options) => ({ type: 'string', enum: values, ...options });"],
 ]);
 const hook = registerHooks({
   resolve(specifier, context, nextResolve) {
@@ -100,7 +102,7 @@ async function setup(t, { fetchReply = () => response(), hasUI = true, confirm =
       const original = process.env;
       process.env = options.key === undefined ? env : { OPENAI_IMAGE_API_KEY: options.key };
       try {
-        return instance.tool.execute("call", params, signalFor(options), undefined, {
+        return (options.instance ?? instance).tool.execute("call", params, signalFor(options), undefined, {
           cwd: workdir, hasUI: options.hasUI ?? hasUI, ui,
           sessionManager: options.manager === undefined ? manager : options.manager,
         });
@@ -129,7 +131,11 @@ async function rejected(f, reason, expectedEvents, files = []) {
 test("registers only generate_image without network startup", () => {
   const { tool, commands, events } = initial;
   assert.equal(tool.name, "generate_image");
-  assert.deepEqual(Object.keys(tool.parameters.properties), ["prompt", "filename"]);
+  assert.deepEqual(Object.keys(tool.parameters.properties), ["prompt", "filename", "quality"]);
+  const { quality } = tool.parameters.properties;
+  assert.equal(quality.optional, true);
+  assert.equal(quality.type, "string");
+  assert.deepEqual(quality.enum, ["low", "medium"]);
   assert.equal(tool.parameters.additionalProperties, false);
   assert.deepEqual(startup, []);
   assert.deepEqual([...commands.keys()], ["images-revoke"]);
@@ -160,6 +166,32 @@ test("one explicit approval sends the fixed UTF-8 request and writes exactly the
   });
   assert.deepEqual(await readdir(join(f.cwd, "artifacts")), [FILE]);
   assert.deepEqual(await readFile(join(f.cwd, "artifacts", FILE)), png);
+});
+
+test("accepts only low and medium quality in the request payload", async (t) => {
+  const f = await setup(t);
+  for (const quality of ["low", "medium"]) {
+    const filename = `${quality}.png`;
+    assert.deepEqual(await f.run({ ...named(filename), quality }), success(`artifacts/${filename}`));
+    assert.deepEqual(await readFile(join(f.cwd, "artifacts", filename)), png);
+  }
+  assert.deepEqual(eventNames(f), ["confirm", "fetch", "fetch"]);
+  assert.deepEqual(f.requests.map(([, { body }]) => JSON.parse(body)), ["low", "medium"].map((quality) => ({
+    model: "gpt-image-2.5-flare", prompt: PROMPT, n: 1, quality, size: "1024x1024", output_format: "png",
+  })));
+});
+
+test("rejects non-enum quality before approval, POST, or writing", async (t) => {
+  const f = await setup(t);
+  for (const quality of ["high", "auto", "LOW", "Medium", "medium ", "", null, 1, ["medium"]]) {
+    const result = await f.run({ ...named(FILE), quality });
+    assert.equal(f.requests.length, 0);
+    assert.deepEqual(f.events, []);
+    assert.deepEqual(await readdir(f.cwd), []);
+    assert.deepEqual(result, {
+      isError: true, content: [{ type: "text", text: 'Image quality must be "low" or "medium".' }], details: {},
+    });
+  }
 });
 
 test("defaults to a generated PNG basename", async (t) => {
@@ -298,12 +330,16 @@ for (const [name, fetchReply, reason] of [
 
 test("canceling after dispatch stops processing without writing or retrying", async (t) => {
   const controller = new AbortController();
-  const f = await setup(t, { signal: controller.signal, fetchReply: () => {
+  const f = await setup(t, { fetchReply: () => {
     controller.abort(KEY);
     return response();
   } });
-  await rejected(f, "Image generation was canceled.", ["confirm", "fetch"]);
+  assert.equal(errorText(await f.run(named(FILE), f.cwd, { signal: controller.signal })), "Image generation was canceled.");
+  assert.deepEqual(eventNames(f), ["confirm", "fetch"]);
+  assert.deepEqual(await readdir(f.cwd), []);
   assert.equal(f.requests[0][1].signal.aborted, true);
+  assert.deepEqual(await f.run(), success("artifacts/poster.png"));
+  assert.deepEqual(eventNames(f), ["confirm", "fetch", "fetch"]);
 });
 
 test("passes a bounded deadline into fetch and cancels a stalled response body", async (t) => {
@@ -335,6 +371,115 @@ test("approval covers multiple images in one chat, including two calls waiting t
   assert.deepEqual(await second, success("artifacts/second.png"));
   assert.deepEqual(await f.run(named("third.png")), success("artifacts/third.png"));
   assert.deepEqual(eventNames(f), ["confirm", "fetch", "fetch", "fetch"]);
+});
+
+test("reserves a destination before waiting for approval", async (t) => {
+  const decision = Promise.withResolvers();
+  const f = await setup(t, { confirm: () => decision.promise });
+  const first = f.run();
+  const duplicate = f.run(named(FILE), f.cwd, { instance: install() });
+  try {
+    const result = await Promise.race([duplicate, nextTurn()]);
+    assert.deepEqual(eventNames(f), ["confirm"]);
+    assert.equal(f.requests.length, 0);
+    assert.deepEqual(await readdir(f.cwd), []);
+    assert.deepEqual(result, {
+      isError: true, content: [{ type: "text", text: "An image with that filename is already in progress." }], details: {},
+    });
+  } finally {
+    decision.resolve(false);
+    await Promise.allSettled([first, duplicate]);
+  }
+  assert.equal(errorText(await first), "Image generation was not approved.");
+});
+
+test("rejects a duplicate through a canonical workspace alias while the first POST is pending", async (t) => {
+  const sent = Promise.withResolvers();
+  const reply = Promise.withResolvers();
+  const f = await setup(t, { fetchReply() { sent.resolve(); return reply.promise.then(() => response()); } });
+  const workspace = join(f.cwd, "workspace");
+  const alias = join(f.cwd, "alias");
+  await mkdir(workspace);
+  await symlink(workspace, alias, process.platform === "win32" ? "junction" : "dir");
+  const first = f.run(named(FILE), workspace);
+  const other = install();
+  let duplicate;
+  try {
+    await Promise.race([sent.promise, nextTurn()]);
+    assert.deepEqual(eventNames(f), ["confirm", "fetch"]);
+    for (const name of process.platform === "win32" ? [FILE, FILE.toUpperCase()] : [FILE]) {
+      duplicate = f.run(named(name), alias, { instance: other });
+      const result = await Promise.race([duplicate, nextTurn()]);
+      assert.equal(f.requests.length, 1);
+      assert.deepEqual(eventNames(f), ["confirm", "fetch"]);
+      assert.deepEqual(await readdir(workspace), []);
+      assert.deepEqual(result, {
+        isError: true, content: [{ type: "text", text: "An image with that filename is already in progress." }], details: {},
+      });
+    }
+  } finally {
+    reply.resolve();
+    await Promise.allSettled([first, duplicate]);
+  }
+  assert.deepEqual(await first, success("artifacts/poster.png"));
+  assert.deepEqual(await readdir(join(workspace, "artifacts")), [FILE]);
+  assert.deepEqual(await readFile(join(workspace, "artifacts", FILE)), png);
+});
+
+test("overlaps two POSTs in one workspace, rejects a third, and releases a slot on success", async (t) => {
+  const reply = Promise.withResolvers();
+  const f = await setup(t, { fetchReply() { return reply.promise.then(() => response()); } });
+  const otherWorkspace = join(f.cwd, "other-workspace");
+  await mkdir(otherWorkspace);
+  const first = f.run();
+  const second = f.run(named("second.png"));
+  let third;
+  let independent;
+  try {
+    await nextTurn();
+    assert.deepEqual(eventNames(f), ["confirm", "fetch", "fetch"]);
+    third = f.run(named("third.png"), f.cwd, { instance: install() });
+    const result = await Promise.race([third, nextTurn()]);
+    assert.equal(f.requests.length, 2);
+    assert.deepEqual(eventNames(f), ["confirm", "fetch", "fetch"]);
+    assert.deepEqual(await readdir(f.cwd), ["other-workspace"]);
+    assert.deepEqual(result, {
+      isError: true, content: [{ type: "text", text: "Two image generations are already in progress in this workspace." }], details: {},
+    });
+    independent = f.run(named(FILE), otherWorkspace, { instance: install() });
+    await nextTurn();
+    assert.deepEqual(eventNames(f), ["confirm", "fetch", "fetch", "confirm", "fetch"]);
+  } finally {
+    reply.resolve();
+    await Promise.allSettled([first, second, third, independent]);
+  }
+  assert.deepEqual(await first, success("artifacts/poster.png"));
+  assert.deepEqual(await second, success("artifacts/second.png"));
+  assert.deepEqual(await independent, success("artifacts/poster.png"));
+  assert.deepEqual(await readdir(join(f.cwd, "artifacts")), [FILE, "second.png"]);
+  assert.deepEqual(await f.run(named("third.png")), success("artifacts/third.png"));
+  assert.equal(f.requests.length, 4);
+  assert.deepEqual(await readdir(join(f.cwd, "artifacts")), [FILE, "second.png", "third.png"]);
+});
+
+test("a denied approval releases the same destination for a later call", async (t) => {
+  let approved = false;
+  const f = await setup(t, { confirm: () => approved });
+  await rejected(f, "Image generation was not approved.", ["confirm"]);
+  approved = true;
+  assert.deepEqual(await f.run(), success("artifacts/poster.png"));
+  assert.deepEqual(eventNames(f), ["confirm", "confirm", "fetch"]);
+});
+
+test("a failed POST releases the same destination for a later call", async (t) => {
+  let attempts = 0;
+  const f = await setup(t, { fetchReply() {
+    if (++attempts === 1) throw new Error("synthetic offline");
+    return response();
+  } });
+  await rejected(f, failure, ["confirm", "fetch"]);
+  assert.deepEqual(await f.run(), success("artifacts/poster.png"));
+  assert.deepEqual(eventNames(f), ["confirm", "fetch", "fetch"]);
 });
 
 test("an earlier approval cannot authorize a different or unidentified session", async (t) => {
@@ -404,15 +549,17 @@ test("revocation rejects a late click and forces an independent new confirmation
 test("revocation after dispatch aborts the local request and prevents the save", async (t) => {
   const sent = Promise.withResolvers();
   const result = Promise.withResolvers();
-  const f = await setup(t, { fetchReply() { sent.resolve(); return result.promise; } });
+  const f = await setup(t, { fetchReply() { sent.resolve(); return result.promise.then(() => response()); } });
   const running = f.run();
   await sent.promise;
   await f.revoke();
   assert.equal(f.requests[0][1].signal.aborted, true);
-  result.resolve(response());
-  assert.match(errorText(await running), /canceled/);
+  result.resolve();
+  assert.equal(errorText(await running), "Image generation was canceled.");
   assert.deepEqual(await readdir(f.cwd), []);
   assert.deepEqual(eventNames(f), ["confirm", "fetch", "notify"]);
+  assert.deepEqual(await f.run(), success("artifacts/poster.png"));
+  assert.deepEqual(eventNames(f), ["confirm", "fetch", "notify", "confirm", "fetch"]);
 });
 
 test("a canceled second caller cannot send a request even when the first grants the chat", async (t) => {

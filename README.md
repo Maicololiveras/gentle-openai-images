@@ -15,7 +15,9 @@ When working from a checkout before a release, replace the Git source with its a
 
 ## Use `generate_image`
 
-`generate_image` is an independent tool for Gentle Shell and Pi. It accepts a text `prompt` and an optional simple PNG `filename`, such as `poster.png`. If you leave out the filename, the tool generates one. After you approve image generation in that chat, each tool call requests one 1024×1024 PNG at low quality from `gpt-image-2.5-flare`. The tool returns a relative path such as `artifacts/poster.png`; it does not replace existing files or follow an `artifacts` symlink or junction.
+`generate_image` is an independent tool for Gentle Shell and Pi. It accepts a text `prompt` and an optional simple PNG `filename`, such as `poster.png`. If you leave out the filename, the tool generates one. Each approved tool call requests one 1024×1024 PNG from `gpt-image-2.5-flare`. The optional `quality` accepts exactly `low` (the default) or `medium` for more detail. The tool returns a relative path such as `artifacts/poster.png`; it does not replace existing files or follow an `artifacts` symlink or junction.
+
+Up to two images with different destination filenames can generate in parallel per workspace in the same process. The tool reserves each destination before approval, treating case variants of a filename as the same on Windows. A duplicate destination or third concurrent call is rejected without a request to OpenAI; the tool does not queue or retry it. This is an in-process guard, not a cross-process lock. Separate processes may both send a request for the same filename, but the final exclusive write will not overwrite an existing file.
 
 For example, ask Gentle Shell: “Generate two café poster concepts and save them as separate PNGs.” Approve the first prompt to allow this live chat to make subsequent image requests without another dialog. Each image prompt goes to OpenAI and may use API credits. The approval stays in memory only; it is not shared with another chat, a resumed or forked chat, or another API key or workspace. Use `/images-revoke` to revoke it before the next request. A later request after revocation needs a fresh approval.
 

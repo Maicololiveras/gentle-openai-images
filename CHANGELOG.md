@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Generate up to two images in parallel per workspace and process. Reserve destination filenames before approval so duplicates and third concurrent calls are rejected without sending another request.
+- Accept optional `quality: "medium"` for more detail; `"low"` remains the default.
+
 ## 0.2.0
 
 - Ask once per live chat for image generation. Keep the grant in memory, with `/images-revoke` and a fresh approval on session changes.

@@ -1,3 +1,4 @@
+import { StringEnum } from "@earendil-works/pi-ai";
 import { type ExtensionAPI, withFileMutationQueue } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { generateImage, MODEL } from "../src/openai-images.mjs";
@@ -38,6 +39,7 @@ export default function (pi: ExtensionAPI) {
     parameters: Type.Object({
       prompt: Type.String({ description: "Text describing the image to generate." }),
       filename: Type.Optional(Type.String({ description: "Simple PNG basename, for example image.png. Omit for an automatic name." })),
+      quality: Type.Optional(StringEnum(["low", "medium"] as const, { description: "Image quality. Defaults to low; choose medium for more detail." })),
     }, { additionalProperties: false }),
     async execute(_toolCallId, params, signal, _onUpdate, ctx) {
       const result = await generateImage(params, ctx, signal, withFileMutationQueue, permission);

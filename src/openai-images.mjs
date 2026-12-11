@@ -12,11 +12,32 @@ const FILENAME = /^[a-z0-9_-]{1,96}\.png(?![\s\S])/i;
 const RESERVED = /^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])\./i;
 const BAD_DIRECTORY = "Workspace artifacts must be a real directory, not a link.";
 const EXISTS = "An artifact with that filename already exists.";
+const DUPLICATE = "An image with that filename is already in progress.";
+const SATURATED = "Two image generations are already in progress in this workspace.";
 const CANCELED = "Image generation was canceled.";
 const INVALID_IMAGE = "OpenAI Images returned an invalid image response.";
 
 class ArtifactError extends Error {}
 class InvalidResponse extends Error {}
+
+// Shared by all tool registrations in this process. A slot covers approval,
+// the request, and the exclusive write; other processes do not see it.
+const reservations = new Map();
+
+function reserveDestination(canonicalWorkspace, name) {
+  const windows = process.platform === "win32";
+  const workspace = windows ? canonicalWorkspace.toLowerCase() : canonicalWorkspace;
+  const destination = windows ? name.toLowerCase() : name;
+  let active = reservations.get(workspace);
+  if (active?.has(destination)) throw new ArtifactError(DUPLICATE);
+  if (active?.size === 2) throw new ArtifactError(SATURATED);
+  if (!active) reservations.set(workspace, active = new Set());
+  active.add(destination);
+  return () => {
+    active.delete(destination);
+    if (active.size === 0) reservations.delete(workspace);
+  };
+}
 
 function entry(path) {
   try {
@@ -167,7 +188,7 @@ function decodePng(body) {
   }
 }
 
-async function requestPng(prompt, key, signal) {
+async function requestPng(prompt, quality, key, signal) {
   const deadline = AbortSignal.timeout(TIMEOUT_MS);
   const requestSignal = signal ? AbortSignal.any([signal, deadline]) : deadline;
   try {
@@ -177,7 +198,7 @@ async function requestPng(prompt, key, signal) {
       redirect: "error",
       signal: requestSignal,
       headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json; charset=utf-8" },
-      body: JSON.stringify({ model: MODEL, prompt, n: 1, quality: "low", size: "1024x1024", output_format: "png" }),
+      body: JSON.stringify({ model: MODEL, prompt, n: 1, quality, size: "1024x1024", output_format: "png" }),
     });
     if (!response.ok || response.redirected) {
       discard(response.body);
@@ -192,7 +213,7 @@ async function requestPng(prompt, key, signal) {
   }
 }
 
-export async function generateImage({ prompt, filename }, ctx, signal, withFileMutationQueue, permission) {
+export async function generateImage({ prompt, filename, quality = "low" }, ctx, signal, withFileMutationQueue, permission) {
   if (signal?.aborted) return { error: CANCELED };
   if (!ctx.hasUI) return { error: "Image generation requires interactive approval." };
   const key = process.env.OPENAI_IMAGE_API_KEY?.trim();
@@ -202,7 +223,11 @@ export async function generateImage({ prompt, filename }, ctx, signal, withFileM
   if (typeof name !== "string" || !FILENAME.test(name) || RESERVED.test(name)) {
     return { error: "Use a simple PNG filename (for example, image.png)." };
   }
+  if (quality !== "low" && quality !== "medium") {
+    return { error: 'Image quality must be "low" or "medium".' };
+  }
 
+  let release;
   try {
     const path = realpathSync(ctx.cwd);
     const { dev, ino } = lstatSync(path, { bigint: true });
@@ -210,11 +235,12 @@ export async function generateImage({ prompt, filename }, ctx, signal, withFileM
     const directory = join(path, "artifacts");
     const target = join(directory, name);
     checkDestination(workspace, directory, target);
+    release = reserveDestination(path, name);
     const lease = await permission.acquire(ctx, signal, workspace, key);
     if (lease.error) return lease;
     if (lease.signal.aborted || !lease.isCurrent()) return { error: CANCELED };
     checkDestination(workspace, directory, target);
-    const result = await requestPng(prompt, key, lease.signal);
+    const result = await requestPng(prompt, quality, key, lease.signal);
     if (lease.signal.aborted || !lease.isCurrent()) return { error: CANCELED };
     if (result.error) return result;
 
@@ -229,5 +255,7 @@ export async function generateImage({ prompt, filename }, ctx, signal, withFileM
     if (error instanceof ArtifactError) return { error: error.message };
     if (error.code === "EEXIST") return { error: EXISTS };
     return { error: "Could not save the workspace image artifact." };
+  } finally {
+    release?.();
   }
 }
