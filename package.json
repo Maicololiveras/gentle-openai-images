@@ -20,6 +20,7 @@
   "files": [
     "extensions/openai-images.ts",
     "src/openai-images.mjs",
+    "src/session-permission.mjs",
     "CHANGELOG.md"
   ],
   "scripts": {

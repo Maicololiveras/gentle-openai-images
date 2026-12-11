@@ -1,6 +1,6 @@
 # Gentle OpenAI Images
 
-Generate a PNG from Gentle Shell, `gs`, or `gs-p` without changing your chat model or login. The tool is opt-in per request and uses the OpenAI Images API.
+Generate a PNG from Gentle Shell, `gs`, or `gs-p` without changing your chat model or login. The tool uses the OpenAI Images API and asks for approval before its first image request in each live chat.
 
 ## Install
 
@@ -15,9 +15,15 @@ When working from a checkout before a release, replace the Git source with its a
 
 ## Use `generate_image`
 
-`generate_image` is an independent tool for Gentle Shell and Pi. It accepts a text `prompt` and an optional simple PNG `filename`, such as `poster.png`. If you leave out the filename, the tool generates one. After you approve, it requests one 1024×1024 PNG at low quality from `gpt-image-2.5-flare`. The tool returns a relative path such as `artifacts/poster.png`; it does not replace existing files or follow an `artifacts` symlink or junction.
+`generate_image` is an independent tool for Gentle Shell and Pi. It accepts a text `prompt` and an optional simple PNG `filename`, such as `poster.png`. If you leave out the filename, the tool generates one. After you approve image generation in that chat, each tool call requests one 1024×1024 PNG at low quality from `gpt-image-2.5-flare`. The tool returns a relative path such as `artifacts/poster.png`; it does not replace existing files or follow an `artifacts` symlink or junction.
 
-For example, ask Gentle Shell: “Generate an image of a café at dusk and save it as `poster.png`.” The confirmation is for one request: your prompt will be sent to OpenAI and the request may consume API credits. No image request is made at startup or in headless mode, or if you decline, cancel before the request, or have no image API key. Failed requests are not retried. Canceling after approval can stop local processing but cannot undo a request already sent.
+For example, ask Gentle Shell: “Generate two café poster concepts and save them as separate PNGs.” Approve the first prompt to allow this live chat to make subsequent image requests without another dialog. Each image prompt goes to OpenAI and may use API credits. The approval stays in memory only; it is not shared with another chat, a resumed or forked chat, or another API key or workspace. Use `/images-revoke` to revoke it before the next request. A later request after revocation needs a fresh approval.
+
+No image request is made at startup or in headless mode, or if you decline, cancel before dispatch, or have no image API key. Failed requests are not retried. Canceling or revoking can stop local processing but cannot undo a request already sent.
+
+### Preview the result
+
+GPUI receives a PNG preview in the tool result for files up to 2 MiB. Expand the tool result if it is collapsed. The regular chat-model context gets the saved path, not the preview bytes; the UI's transcript can retain the preview. Larger files are still saved unchanged and the tool returns their path.
 
 ## Start with a dedicated API key
 
@@ -49,7 +55,7 @@ Stable `gs` and GPUI share the stable packages, but package sharing does **not**
 
 OpenAI Images uses API credits from the organization that owns the key. An OpenAI chat or Codex OAuth login does not authenticate this tool. Eligible ChatGPT Pro and Business subscribers can [claim included API credits](https://developers.openai.com/api/docs/guides/chatgpt-api-credits), including credits for image generation. Use a project key from the linked API organization. A model may still require project allowlisting and API organization verification; seeing it in the catalog does not prove it can generate an image.
 
-To avoid extra charges, leave auto-reload off and do not add paid credits. If the organization has no credit balance left, requests stop. A generation uses credits only if authorized and processed by the API; declining the tool confirmation sends nothing.
+To avoid extra charges, leave auto-reload off and do not add paid credits. If the organization has no credit balance left, requests stop. One chat approval can cover multiple billable generations; declining it sends nothing. Revocation does not reverse requests already sent.
 
 ## Local development
 
