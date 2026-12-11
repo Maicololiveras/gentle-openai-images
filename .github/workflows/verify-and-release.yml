@@ -1,0 +1,78 @@
+name: Verify and release
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: ${{ matrix.os }} / Pi ${{ matrix.pi }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        pi: ["1.5.0", "1.8.0"]
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+        with:
+          node-version: "24"
+      - run: npm test
+      - run: npm pack --dry-run --ignore-scripts
+      - name: Install the test-only Pi runtime
+        shell: bash
+        env:
+          PI_VERSION: ${{ matrix.pi }}
+        run: npm install --prefix "$RUNNER_TEMP/pi" --no-save --no-package-lock --ignore-scripts --no-audit --no-fund "@earendil-works/pi-coding-agent@$PI_VERSION"
+      - name: Verify the installed extension over real Pi RPC with synthetic requests
+        shell: bash
+        run: node scripts/rpc-smoke.mjs "$RUNNER_TEMP/pi/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js"
+
+  publish:
+    name: Publish v0.2.0
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    concurrency:
+      group: publish-v0.2.0
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          persist-credentials: false
+      - name: Publish this reviewed version only
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(node -p "require('./package.json').version")"
+          [[ "$version" == "0.2.0" ]] || exit 0
+          tag="v$version"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          if git ls-remote --exit-code --refs origin "refs/tags/$tag" >/dev/null; then
+            git fetch --no-tags origin "refs/tags/$tag"
+            if [[ "$(git rev-parse 'FETCH_HEAD^{commit}')" != "$GITHUB_SHA" ]]; then
+              echo "$tag already exists on another revision; leaving it untouched."
+              exit 0
+            fi
+            if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then exit 0; fi
+          else
+            status=$?
+            [[ "$status" == "2" ]] || exit "$status"
+          fi
+          awk '/^## 0\.2\.0$/{read_version=1;next} /^## /&&read_version{exit} read_version' CHANGELOG.md > "$RUNNER_TEMP/release-notes.md"
+          test -s "$RUNNER_TEMP/release-notes.md"
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "$tag" --notes-file "$RUNNER_TEMP/release-notes.md"

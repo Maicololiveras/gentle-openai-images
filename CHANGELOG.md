@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.0
 
 - Ask once per live chat for image generation. Keep the grant in memory, with `/images-revoke` and a fresh approval on session changes.
 - Include a bounded PNG preview in the tool result for GPUI without feeding it back to the conversation model.
