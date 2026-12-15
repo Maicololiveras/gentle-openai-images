@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.0
+
+First stable release. Generate PNGs with per-chat approval, low or medium quality, and up to two concurrent requests per workspace and process.
+
 ## 0.3.0
 
 - Generate up to two images in parallel per workspace and process. Reserve destination filenames before approval so duplicates and third concurrent calls are rejected without sending another request.
